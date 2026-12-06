@@ -1,0 +1,86 @@
+# Publishes the site to www.meshlab.net: the Tophost space that also serves MeshLab's
+# update endpoint under update/, which is why the site moved there from GitHub Pages --
+# Tophost gives a certificate only to a space both meshlab.net and www.meshlab.net point
+# at. See docs/design/release_process.md in cnr-isti-vclab/meshlab2.
+#
+# Needs two repository secrets, the Tophost FTP account: FTP_USER and FTP_PASSWORD.
+
+name: Deploy to www.meshlab.net
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# Two uploads into one directory at once would interleave.
+concurrency:
+  group: deploy-www
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history, so each file can carry the time it last changed (below).
+          fetch-depth: 0
+
+      # A checkout stamps every file with the moment of the checkout, which would make
+      # each run re-upload all 260 MB. Giving each file its last commit's time instead
+      # lets the upload send only what changed since the previous deploy.
+      - name: Restore file times from history
+        run: |
+          git ls-files -z | while IFS= read -r -d '' f; do
+            touch -d "$(git log -1 --format=%cI -- "$f")" "$f"
+          done
+
+      - name: Install lftp
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lftp
+
+      # The FTP server presents its certificate without the intermediate that signed it,
+      # so a strict client cannot reach a trusted root ("unable to get local issuer
+      # certificate"). Fetch that intermediate from the address the certificate itself
+      # names (its AIA field) and trust it alongside the system roots. Plain HTTP is
+      # enough: a forged intermediate would not chain to a root and verification would
+      # still fail. Read at each run, so it follows the host when it renews or changes CA.
+      - name: Complete the server's certificate chain
+        run: |
+          url=$(openssl s_client -starttls ftp -connect w-04.th.seeweb.it:21 </dev/null 2>/dev/null \
+                | openssl x509 -noout -ext authorityInfoAccess | sed -n 's/.*CA Issuers - URI://p')
+          curl -fsS "$url" | openssl x509 -inform DER > "$RUNNER_TEMP/intermediate.pem"
+          cat /etc/ssl/certs/ca-certificates.crt "$RUNNER_TEMP/intermediate.pem" > "$RUNNER_TEMP/ca.pem"
+
+      # Upload only, never delete. The space holds what this repository does not: the
+      # update endpoint and its census database under update/, and whatever the host
+      # keeps there. A mirror that deleted could wipe the census on a bad exclude, so a
+      # file removed here has to be removed on the server by hand.
+      #
+      # TLS is forced, against the host's own name, whose certificate is valid
+      # (*.th.seeweb.it); ftp.meshlab.net is the same machine without a matching
+      # certificate. The password reaches lftp through the environment, not argv.
+      - name: Upload
+        env:
+          FTP_USER: ${{ secrets.FTP_USER }}
+          LFTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          # Unquoted, so the shell fills in $FTP_USER; the password is never in the script.
+          lftp <<LFTP
+          set cmd:fail-exit true
+          set ftp:ssl-force true
+          set ftp:ssl-protect-data true
+          set ssl:verify-certificate true
+          set ssl:ca-file $RUNNER_TEMP/ca.pem
+          set net:max-retries 3
+          open --env-password -u "$FTP_USER" ftp://w-04.th.seeweb.it
+          # The endpoint must already be here: proof that this is the site's document
+          # root and not some other directory about to be filled with the website.
+          cls update/latest.php
+          mirror --reverse --only-newer --verbose --parallel=4 \
+            --exclude-glob .git* --exclude-glob .github/ --exclude-glob .DS_Store \
+            --exclude-glob CNAME --exclude-glob README.md --exclude ^update/ \
+            . .
+          LFTP
