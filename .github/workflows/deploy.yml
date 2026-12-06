@@ -79,8 +79,11 @@ jobs:
           # The endpoint must already be here: proof that this is the site's document
           # root and not some other directory about to be filled with the website.
           cls update/latest.php
+          # A directory is matched with its trailing slash, which * does not cover:
+          # .git* catches the .gitignore files but not .git/ itself, so both are named.
           mirror --reverse --only-newer --verbose --parallel=4 \
-            --exclude-glob .git* --exclude-glob .github/ --exclude-glob .DS_Store \
+            --exclude-glob .git/ --exclude-glob .git* --exclude-glob .github/ \
+            --exclude-glob .DS_Store \
             --exclude-glob CNAME --exclude-glob README.md --exclude ^update/ \
             . .
           LFTP
